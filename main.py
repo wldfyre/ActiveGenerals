@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+class#!/usr/bin/env python3
 """
 Evony Active Generals Tracker - Main Application
 
@@ -22,13 +22,17 @@ import logging
 def setup_logging(config):
     """Setup application logging"""
     log_level = getattr(logging, config.get('log_level', 'INFO').upper())
+    
+    handlers = [logging.StreamHandler()]
+    
+    # Only add file handler in debug mode
+    if config.get('debug_mode', False):
+        handlers.append(logging.FileHandler('evony_tracker.log', mode='w'))
+    
     logging.basicConfig(
         level=log_level,
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        handlers=[
-            logging.StreamHandler(),
-            logging.FileHandler('evony_tracker.log', mode='w')
-        ]
+        handlers=handlers
     )
 
 def main():

@@ -6,6 +6,7 @@ Uses locations.xml from the global EvonyTools directory for coordinate presets.
 
 import time
 import logging
+import sys
 from typing import Dict, Any, Optional, Tuple
 from xml.etree import ElementTree as ET
 from pathlib import Path
@@ -52,8 +53,13 @@ class GameNavigator:
         coordinates = {}
 
         try:
-            # Use the global locations.xml file from parent directory
-            location_file = Path(__file__).parent.parent.parent / "locations.xml"
+            # Determine locations.xml path based on execution mode
+            if getattr(sys, '_MEIPASS', None):
+                # Running in bundled mode - locations.xml is in the bundle root
+                location_file = Path(sys._MEIPASS) / "locations.xml"
+            else:
+                # Development mode - use the global locations.xml file from parent directory
+                location_file = Path(__file__).parent.parent.parent / "locations.xml"
 
             if not location_file.exists():
                 logger.error(f"Location XML file not found: {location_file}")
@@ -199,6 +205,10 @@ class GameNavigator:
             # Crop the screenshot to the region
             region = screenshot_image.crop((x1, y1, x2, y2))
 
+            # Log RGB value for debugging (even for image comparison filters)
+            midpoint_rgb = self.get_midpoint_rgb(preset_name, screenshot_bytes)
+            logger.info(f"DEBUG: {preset_name} midpoint RGB at ({(x1+x2)//2}, {(y1+y2)//2}): {midpoint_rgb}")
+
             # Load reference image using resource manager
             reference_path = resource_manager.get_resource_path(f"Resources/{preset_name}.png")
             if not reference_path.exists():
@@ -225,18 +235,19 @@ class GameNavigator:
             logger.info(f"DEBUG: Final image sizes - Region: {region.size}, Reference: {reference.size}")
 
             # DEBUG: Save images for visual inspection
-            debug_dir = Path(__file__).parent.parent / "debug_images"
-            debug_dir.mkdir(exist_ok=True)
+            if self.config.get('debug_mode', False):
+                debug_dir = Path(__file__).parent.parent / "debug_images"
+                debug_dir.mkdir(exist_ok=True)
 
-            region_path = debug_dir / f"{preset_name}_region.png"
-            reference_debug_path = debug_dir / f"{preset_name}_reference.png"
+                region_path = debug_dir / f"{preset_name}_region.png"
+                reference_debug_path = debug_dir / f"{preset_name}_reference.png"
 
-            region.save(region_path)
-            reference.save(reference_debug_path)
+                region.save(region_path)
+                reference.save(reference_debug_path)
 
-            logger.info(f"DEBUG: Saved comparison images to {debug_dir}")
-            logger.info(f"DEBUG: Region image: {region_path} (size: {region.size})")
-            logger.info(f"DEBUG: Reference image: {reference_debug_path} (size: {reference.size})")
+                logger.info(f"DEBUG: Saved comparison images to {debug_dir}")
+                logger.info(f"DEBUG: Region image: {region_path} (size: {region.size})")
+                logger.info(f"DEBUG: Reference image: {reference_debug_path} (size: {reference.size})")
 
             # Convert to numpy arrays for comparison
             region_array = np.array(region, dtype=np.float32)
@@ -273,6 +284,46 @@ class GameNavigator:
             logger.error(f"Failed to compare image for {preset_name}: {e}")
             return False
 
+    def get_midpoint_rgb(self, preset_name: str, screenshot_bytes: bytes) -> Tuple[int, int, int]:
+        """Get the RGB value of the midpoint for the passed preset_name"""
+        try:
+            # Convert bytes to PIL Image
+            from io import BytesIO
+            screenshot_image = Image.open(BytesIO(screenshot_bytes))
+
+            # Get coordinates for the preset
+            coords = self._get_coordinates(preset_name)
+            if not coords:
+                logger.warning(f"No coordinates found for {preset_name}")
+                return (0, 0, 0)  # Return black as default
+
+            # Calculate midpoint pixel coordinates
+            x_mid = int((coords['xLoc'] + coords['xDest']) / 2 * self.screen_size[0])
+            y_mid = int((coords['yLoc'] + coords['yDest']) / 2 * self.screen_size[1])
+
+            # Ensure coordinates are within bounds
+            width, height = screenshot_image.size
+            x_mid = max(0, min(x_mid, width - 1))
+            y_mid = max(0, min(y_mid, height - 1))
+
+            # Get RGB value at midpoint
+            rgb = screenshot_image.getpixel((x_mid, y_mid))
+            if isinstance(rgb, int):
+                # Grayscale image, convert to RGB
+                rgb = (rgb, rgb, rgb)
+            elif len(rgb) == 4:
+                # RGBA, take first 3
+                rgb = rgb[:3]
+
+            # Debug statement for captured values
+            logger.info(f"DEBUG: {preset_name} midpoint RGB at ({x_mid}, {y_mid}): {rgb}")
+
+            return rgb
+
+        except Exception as e:
+            logger.error(f"Failed to get RGB for {preset_name}: {e}")
+            return (0, 0, 0)
+
     def set_generals_list_state(self) -> bool:
         """Set the generals list to the desired state by checking current filter states"""
         try:
@@ -302,23 +353,29 @@ class GameNavigator:
                 logger.info("List Mode filter already active")
 
             # Check and set Favorites filter
-            val = self._compare_with_reference_image("GeneralsListFavorites", screenshot_bytes)
-            if not val:  # Images match - filter is active, need to deactivate it
+            rgb = self.get_midpoint_rgb("GeneralsListFavorites", screenshot_bytes)
+            logger.info(f"DEBUG: GeneralsListFavorites RGB: {rgb}")
+            # Active if bright red (high R, low G/B)
+            is_active = rgb[0] > 200 and rgb[1] < 100 and rgb[2] < 100
+            if is_active:  # Filter is active, need to deactivate it
                 logger.info("Favorites filter active, deactivating it")
                 if not self._tap_preset("GeneralsListFavorites"):
                     return False
                 self.state_change_flags['favorites'] = True
-            else:  # Images don't match - filter is already inactive
+            else:  # Filter is already inactive
                 logger.info("Favorites filter already inactive")
 
             # Check and set Idle filter
-            val = self._compare_with_reference_image("GeneralsListIdle", screenshot_bytes)
-            if not val:  # Images match - filter is active, need to deactivate it
+            rgb = self.get_midpoint_rgb("GeneralsListIdle", screenshot_bytes)
+            logger.info(f"DEBUG: GeneralsListIdle RGB: {rgb}")
+            # Active if not dark gray (any channel > 50)
+            is_active = rgb[0] > 50 or rgb[1] > 50 or rgb[2] > 50
+            if is_active:  # Filter is active, need to deactivate it
                 logger.info("Idle filter active, deactivating it")
                 if not self._tap_preset("GeneralsListIdle"):
                     return False
                 self.state_change_flags['idle'] = True
-            else:  # Images don't match - filter is already inactive
+            else:  # Filter is already inactive
                 logger.info("Idle filter already inactive")
 
             logger.info(f"Filter states set: mode={self.state_change_flags['mode']}, favorites={self.state_change_flags['favorites']}, idle={self.state_change_flags['idle']}")

@@ -5,6 +5,7 @@ OCR Engine for text extraction from game screenshots
 import logging
 import io
 import os
+import sys
 from datetime import datetime
 from typing import Optional, Any, Tuple, Dict
 from dataclasses import dataclass
@@ -39,6 +40,10 @@ class OCREngine:
         self.character_recognition_enhancement = config.get('character_recognition_enhancement', True)
         self.languages = config.get('ocr_languages', ['en'])
 
+        # Initialize OCR engine attributes
+        self.reader = None
+        self.pytesseract = None
+
         # Region definitions (pixel coordinates for cropping)
         # These should match the presets in locations.xml
         self.regions: Dict[str, Tuple[int, int, int, int]] = {}
@@ -50,34 +55,44 @@ class OCREngine:
         self._initialize_engine()
 
     def _initialize_engine(self):
-        """Initialize the OCR engine"""
+        """Initialize the OCR engine with fallback logic"""
+        # Try EasyOCR first
         try:
-            if self.engine_type == 'easyocr':
-                import easyocr
-                self.reader = easyocr.Reader(self.languages, gpu=False)  # Set gpu=True if GPU available
-                logger.info("EasyOCR engine initialized")
-            elif self.engine_type == 'tesseract':
-                import pytesseract
-                # pytesseract is configured via path if needed
-                self.pytesseract = pytesseract
-                logger.info("Tesseract engine initialized")
-            else:
-                logger.warning(f"Unknown OCR engine: {self.engine_type}, falling back to EasyOCR")
-                import easyocr
-                self.reader = easyocr.Reader(self.languages, gpu=False)
-                self.engine_type = 'easyocr'
-        except ImportError as e:
-            logger.error(f"Failed to import OCR library: {e}. Please install required packages.")
-            self.reader = None
+            import easyocr
+            self.reader = easyocr.Reader(self.languages, gpu=False)
+            if self.reader is None:
+                raise Exception("EasyOCR Reader creation returned None")
+            self.engine_type = 'easyocr'
+            logger.info("EasyOCR engine initialized successfully")
+            return
         except Exception as e:
-            logger.error(f"Failed to initialize OCR engine: {e}")
+            logger.error(f"Failed to initialize EasyOCR: {e}")
             self.reader = None
+
+        # Fallback to Tesseract
+        logger.info("Attempting fallback to Tesseract OCR")
+        try:
+            import pytesseract
+            self.pytesseract = pytesseract
+            # Test Tesseract
+            version = self.pytesseract.get_tesseract_version()
+            self.engine_type = 'tesseract'
+            logger.info(f"Fallback to Tesseract engine successful (version: {version})")
+        except Exception as e2:
+            logger.error(f"Tesseract fallback also failed: {e2}")
+            self.pytesseract = None
+            raise RuntimeError("Both OCR engines failed to initialize")
 
     def _load_ocr_regions(self) -> None:
         """Load OCR region coordinates from locations.xml"""
         try:
-            # Use the global locations.xml file from parent directory
-            location_file = Path(__file__).parent.parent.parent / "locations.xml"
+            # Determine locations.xml path based on execution mode
+            if getattr(sys, '_MEIPASS', None):
+                # Running in bundled mode - locations.xml is in the bundle root
+                location_file = Path(sys._MEIPASS) / "locations.xml"
+            else:
+                # Development mode - use the global locations.xml file from parent directory
+                location_file = Path(__file__).parent.parent.parent / "locations.xml"
 
             if not location_file.exists():
                 logger.error(f"Location XML file not found: {location_file}")
@@ -153,8 +168,12 @@ class OCREngine:
     def extract_text(self, image_bytes: bytes, region: Optional[str] = None) -> Optional[OCRResult]:
         """Extract text from image region"""
         try:
-            if not self.reader and self.engine_type != 'tesseract':
-                logger.error("OCR engine not initialized")
+            # Check if any OCR engine is available
+            has_reader = hasattr(self, 'reader') and self.reader is not None
+            has_pytesseract = hasattr(self, 'pytesseract') and self.pytesseract is not None
+            
+            if not has_reader and not has_pytesseract:
+                logger.error("No OCR engine available")
                 return None
 
             # Convert bytes to image
@@ -192,7 +211,7 @@ class OCREngine:
                     self._save_debug_image(image, f"{region}_postprocessed" if region else "postprocessed")
 
             # Convert to numpy array for EasyOCR
-            if self.engine_type == 'easyocr':
+            if has_reader:
                 image_np = np.array(image)
                 
                 # Run OCR
@@ -226,7 +245,7 @@ class OCREngine:
                 
                 return OCRResult(text=combined_text, confidence=avg_confidence)
                 
-            elif self.engine_type == 'tesseract':
+            elif has_pytesseract:
                 # For Tesseract
                 text = self.pytesseract.image_to_string(image)
                 confidence = 0.9  # Tesseract doesn't provide per-character confidence easily
@@ -235,6 +254,9 @@ class OCREngine:
                     return OCRResult(text=text.strip(), confidence=confidence)
                 else:
                     return None
+            else:
+                logger.error("No OCR engine available for text extraction")
+                return None
 
         except Exception as e:
             logger.error(f"Text extraction error: {e}")
